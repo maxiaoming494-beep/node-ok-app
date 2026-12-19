@@ -1,7 +1,7 @@
 const http = require('http');
 const os = require('os');
+const crypto = require('crypto');
 const port = process.env.PORT || 8080;
-const startedAt = new Date();
 const logs = [];
 
 function log(message) {
@@ -11,9 +11,63 @@ function log(message) {
   console.log(line);
 }
 
-function send(res, code, type, body) {
-  res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+process.on('uncaughtException', (err) => {
+  log('uncaughtException: ' + (err && err.stack ? err.stack : String(err)));
+});
+
+process.on('unhandledRejection', (reason) => {
+  log('unhandledRejection: ' + (reason && reason.stack ? reason.stack : String(reason)));
+});
+
+function send(res, code, type, body, extraHeaders) {
+  res.writeHead(code, Object.assign({
+    'Content-Type': type,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer'
+  }, extraHeaders || {}));
   res.end(body);
+}
+
+function safeEqual(a, b) {
+  const hashA = crypto.createHash('sha256').update(String(a)).digest();
+  const hashB = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function isAuthorized(req) {
+  const password = process.env.ADMIN_PASSWORD;
+  if (!password) return false;
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Basic ')) return false;
+  let decoded;
+  try {
+    decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
+  } catch (err) {
+    return false;
+  }
+  const sep = decoded.indexOf(':');
+  if (sep < 0) return false;
+  const username = decoded.slice(0, sep);
+  const supplied = decoded.slice(sep + 1);
+  return safeEqual(username, 'admin') && safeEqual(supplied, password);
+}
+
+function requireAuth(req, res) {
+  if (!process.env.ADMIN_PASSWORD) {
+    log('auth locked: ADMIN_PASSWORD not set, ' + req.method + ' ' + req.url);
+    send(res, 401, 'text/plain; charset=utf-8', 'locked');
+    return false;
+  }
+  if (!isAuthorized(req)) {
+    log('auth failed: ' + req.method + ' ' + req.url);
+    send(res, 401, 'text/plain; charset=utf-8', 'unauthorized', {
+      'WWW-Authenticate': 'Basic realm="node-ok-app", charset="UTF-8"'
+    });
+    return false;
+  }
+  return true;
 }
 
 function escapeHtml(value) {
@@ -25,13 +79,6 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-function formatBytes(bytes) {
-  if (!bytes) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  return (bytes / Math.pow(1024, i)).toFixed(1) + ' ' + units[i];
-}
-
 function formatUptime(seconds) {
   const d = Math.floor(seconds / 86400);
   const h = Math.floor(seconds % 86400 / 3600);
@@ -41,53 +88,24 @@ function formatUptime(seconds) {
 }
 
 function status() {
-  const mem = process.memoryUsage();
   const total = os.totalmem();
   const free = os.freemem();
-  const envKeys = ['PORT', 'NODE_ENV', 'HOST', 'DATABASE_URL', 'REDIS_URL', 'API_KEY', 'TOKEN', 'SECRET'];
-  const envPresent = {};
-  envKeys.forEach((key) => { envPresent[key] = Boolean(process.env[key]); });
-  const cpus = os.cpus();
+  const uptimeSeconds = Math.floor(process.uptime());
   return {
     ok: true,
-    service: 'node-ok-app',
     time: new Date().toISOString(),
-    startedAt: startedAt.toISOString(),
-    uptimeSeconds: Math.floor(process.uptime()),
-    port: Number(port),
-    pid: process.pid,
-    node: process.version,
-    platform: process.platform,
-    arch: process.arch,
-    hostname: os.hostname(),
-    memory: {
-      rss: mem.rss,
-      heapUsed: mem.heapUsed,
-      heapTotal: mem.heapTotal,
-      external: mem.external,
-      systemTotal: total,
-      systemFree: free,
-      systemUsed: total - free,
-      systemUsedPercent: Math.round((total - free) / total * 1000) / 10
-    },
-    cpu: {
-      count: cpus.length,
-      model: cpus[0] ? cpus[0].model : null,
-      loadAverage: os.loadavg()
-    },
-    env: {
-      present: envPresent,
-      count: Object.keys(process.env).length
-    }
+    uptimeSeconds: uptimeSeconds,
+    uptime: formatUptime(uptimeSeconds),
+    memoryUsedPercent: Math.round((total - free) / total * 1000) / 10,
+    cpuLoadAverage: os.loadavg(),
+    nodeVersion: process.version,
+    port: Number(port)
   };
 }
 
 function renderHtml() {
   const s = status();
-  const load = s.cpu.loadAverage.map((n) => n.toFixed(2)).join(' / ');
-  const envRows = Object.keys(s.env.present).map((key) =>
-    '<tr><td>' + escapeHtml(key) + '</td><td>' + (s.env.present[key] ? '已设置' : '未设置') + '</td></tr>'
-  ).join('');
+  const load = s.cpuLoadAverage.map((n) => n.toFixed(2)).join(' / ');
   const recentLogs = logs.slice(-100).join('\n') || '(no logs)';
   return `<!doctype html>
 <html lang="zh-CN">
@@ -105,8 +123,6 @@ h1{font-size:24px;margin:8px 0 4px}.sub{color:#94a3b8;margin:0 0 16px}
 .label{color:#94a3b8;font-size:13px}.value{font-size:19px;font-weight:700;margin-top:6px;word-break:break-all}
 a{display:inline-block;background:#2563eb;color:#fff;border-radius:10px;padding:10px 14px;text-decoration:none;font-size:15px;margin:0 8px 8px 0}
 pre{background:#020617;border:1px solid #334155;border-radius:14px;padding:14px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.5}
-table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:14px;overflow:hidden}
-td{padding:10px 14px;border-bottom:1px solid #334155}
 h2{font-size:18px;margin:24px 0 10px}
 </style>
 </head>
@@ -115,20 +131,14 @@ h2{font-size:18px;margin:24px 0 10px}
 <h1>node-ok-app 管理面板</h1>
 <p class="sub">服务端渲染 · ${escapeHtml(s.time)} · 每 10 秒自动刷新</p>
 <div class="grid">
-<div class="card"><div class="label">Uptime</div><div class="value">${escapeHtml(formatUptime(s.uptimeSeconds))}</div></div>
-<div class="card"><div class="label">内存使用</div><div class="value">${s.memory.systemUsedPercent}%</div></div>
+<div class="card"><div class="label">Uptime</div><div class="value">${escapeHtml(s.uptime)}</div></div>
+<div class="card"><div class="label">内存使用</div><div class="value">${s.memoryUsedPercent}%</div></div>
 <div class="card"><div class="label">CPU 负载</div><div class="value">${escapeHtml(load)}</div></div>
-<div class="card"><div class="label">进程内存 RSS</div><div class="value">${escapeHtml(formatBytes(s.memory.rss))}</div></div>
-<div class="card"><div class="label">系统内存</div><div class="value">${escapeHtml(formatBytes(s.memory.systemUsed))} / ${escapeHtml(formatBytes(s.memory.systemTotal))}</div></div>
-<div class="card"><div class="label">CPU 核心</div><div class="value">${s.cpu.count}</div></div>
-<div class="card"><div class="label">Node</div><div class="value">${escapeHtml(s.node)}</div></div>
+<div class="card"><div class="label">Node 版本</div><div class="value">${escapeHtml(s.nodeVersion)}</div></div>
 <div class="card"><div class="label">端口</div><div class="value">${s.port}</div></div>
-<div class="card"><div class="label">PID</div><div class="value">${s.pid}</div></div>
+<div class="card"><div class="label">时间</div><div class="value">${escapeHtml(s.time)}</div></div>
 </div>
 <a href="/">刷新</a><a href="/health">/health</a><a href="/ok">/ok</a><a href="/api/status">/api/status</a><a href="/api/logs">/api/logs</a>
-<h2>环境变量检查</h2>
-<table>${envRows}</table>
-<p class="sub">环境变量总数：${s.env.count}（仅显示是否设置，不显示值）</p>
 <h2>状态 JSON</h2><pre>${escapeHtml(JSON.stringify(s, null, 2))}</pre>
 <h2>最近日志</h2><pre>${escapeHtml(recentLogs)}</pre>
 </main>
@@ -137,19 +147,38 @@ h2{font-size:18px;margin:24px 0 10px}
 }
 
 const server = http.createServer((req, res) => {
-  const path = (req.url || '/').split('?')[0];
-  log(req.method + ' ' + req.url);
-  if (path === '/') {
-    send(res, 200, 'text/html; charset=utf-8', renderHtml());
-  } else if (path === '/health' || path === '/ok') {
-    send(res, 200, 'text/plain; charset=utf-8', 'ok');
-  } else if (path === '/api/status') {
-    send(res, 200, 'application/json; charset=utf-8', JSON.stringify(status(), null, 2));
-  } else if (path === '/api/logs') {
-    send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, count: logs.length, logs: logs.slice(-100) }, null, 2));
-  } else {
+  try {
+    const path = (req.url || '/').split('?')[0];
+    if (path === '/health' || path === '/ok') {
+      log(req.method + ' ' + req.url);
+      send(res, 200, 'text/plain; charset=utf-8', 'ok');
+      return;
+    }
+    if (path === '/' || path === '/api/status' || path === '/api/logs') {
+      if (!requireAuth(req, res)) return;
+      log(req.method + ' ' + req.url);
+      if (path === '/') {
+        send(res, 200, 'text/html; charset=utf-8', renderHtml(), {
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+        });
+      } else if (path === '/api/status') {
+        send(res, 200, 'application/json; charset=utf-8', JSON.stringify(status(), null, 2));
+      } else {
+        send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, count: logs.length, logs: logs.slice(-100) }, null, 2));
+      }
+      return;
+    }
+    log(req.method + ' ' + req.url);
     send(res, 404, 'text/plain; charset=utf-8', 'not found');
+  } catch (err) {
+    log('request error: ' + (err && err.stack ? err.stack : String(err)));
+    if (!res.headersSent) send(res, 500, 'text/plain; charset=utf-8', 'internal error');
+    else res.end();
   }
+});
+
+server.on('error', (err) => {
+  log('server error: ' + (err && err.stack ? err.stack : String(err)));
 });
 
 server.listen(port, '0.0.0.0', () => log('listening on ' + port));
